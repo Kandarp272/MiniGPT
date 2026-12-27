@@ -272,14 +272,18 @@ static void layernorm_fwd(float *out, float *mean, float *rstd,
 /*
  * Matrix Multiply (forward):  out(M,N) = inp(M,K) @ w(K,N) + bias(N)
  */
-static void matmul_fwd(float *out, const float *inp, const float *w,
-                        const float *bias, int M, int K, int N) {
+static void matmul_fwd(float * restrict out, const float * restrict inp,
+                        const float * restrict w, const float * restrict bias,
+                        int M, int K, int N) {
     for (int i = 0; i < M; i++) {
-        for (int j = 0; j < N; j++) {
-            float val = bias ? bias[j] : 0.0f;
-            for (int k = 0; k < K; k++)
-                val += inp[i*K+k] * w[k*N+j];
-            out[i*N+j] = val;
+        float *out_row = out + i * N;
+        for (int j = 0; j < N; j++)
+            out_row[j] = bias ? bias[j] : 0.0f;
+        for (int k = 0; k < K; k++) {
+            float a = inp[i*K+k];
+            const float *w_row = w + k*N;
+            for (int j = 0; j < N; j++)
+                out_row[j] += a * w_row[j];
         }
     }
 }
