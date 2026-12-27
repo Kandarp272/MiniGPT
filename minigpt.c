@@ -827,15 +827,34 @@ static void save_ckpt(const Model *m, const char *path) {
 static int load_ckpt(Model *m, const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "Cannot open %s\n", path); return 0; }
-    int magic; fread(&magic, 4, 1, f);
-    if (magic != 0x4D475054) { fprintf(stderr, "Bad checkpoint\n"); fclose(f); return 0; }
-    int hp[6]; fread(hp, sizeof(int), 6, f);
+    int magic;
+    if (fread(&magic, sizeof(magic), 1, f) != 1 || magic != 0x4D475054) {
+        fprintf(stderr, "Bad or truncated checkpoint: %s\n", path);
+        fclose(f); return 0;
+    }
+    int hp[6];
+    if (fread(hp, sizeof(hp[0]), 6, f) != 6) {
+        fprintf(stderr, "Truncated checkpoint header: %s\n", path);
+        fclose(f); return 0;
+    }
     if (hp[0]!=VOCAB_SIZE || hp[1]!=CTX_LEN || hp[2]!=EMBED_DIM ||
         hp[3]!=NUM_HEADS  || hp[4]!=NUM_LAYERS || hp[5]!=FF_DIM) {
         fprintf(stderr, "Checkpoint arch mismatch\n"); fclose(f); return 0;
     }
-    int np; fread(&np, sizeof(int), 1, f);
-    fread(m->params, sizeof(float), (size_t)np, f);
+    int np;
+    if (fread(&np, sizeof(np), 1, f) != 1) {
+        fprintf(stderr, "Truncated checkpoint: missing parameter count\n");
+        fclose(f); return 0;
+    }
+    if (np != m->lay.total) {
+        fprintf(stderr, "Checkpoint parameter count mismatch: got %d, expected %d\n",
+                np, m->lay.total);
+        fclose(f); return 0;
+    }
+    if (fread(m->params, sizeof(float), (size_t)np, f) != (size_t)np) {
+        fprintf(stderr, "Truncated checkpoint data: %s\n", path);
+        fclose(f); return 0;
+    }
     fclose(f);
     printf("  Loaded checkpoint: %s\n", path);
     return 1;
