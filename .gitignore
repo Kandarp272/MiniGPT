@@ -1,6 +1,8 @@
 # Build output
 minigpt
 minigpt.exe
+test_minigpt
+test_minigpt.exe
 *.o
 *.obj
 
