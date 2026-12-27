@@ -30,6 +30,10 @@
 #include <math.h>
 #include <time.h>
 #include <stdint.h>
+#include <errno.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 /* ========================================================================== */
 /*  Configuration                                                             */
@@ -710,7 +714,7 @@ static void model_backward(Model *m, const int *inp, const int *tgt) {
 /*  AdamW Optimizer                                                           */
 /* ========================================================================== */
 
-static void adamw_step(Model *m, float lr, int step) {
+static void adamw_step(Model *m, float lr, uint64_t step) {
     int n = m->lay.total;
     float bc1 = 1.0f - powf(BETA1, (float)step);
     float bc2 = 1.0f - powf(BETA2, (float)step);
@@ -810,39 +814,151 @@ static void generate(Model *m, const char *prompt, int max_tok, float temp) {
 /*  Checkpoint Save / Load                                                    */
 /* ========================================================================== */
 
-static void save_ckpt(const Model *m, const char *path) {
-    FILE *f = fopen(path, "wb");
-    if (!f) { perror("save_ckpt"); return; }
-    int magic = 0x4D475054; /* "MGPT" */
-    fwrite(&magic, 4, 1, f);
-    int hp[6] = {VOCAB_SIZE, CTX_LEN, EMBED_DIM, NUM_HEADS, NUM_LAYERS, FF_DIM};
-    fwrite(hp, sizeof(int), 6, f);
-    fwrite(&m->lay.total, sizeof(int), 1, f);
-    fwrite(m->params, sizeof(float), (size_t)m->lay.total, f);
+#define CKPT_MAGIC   0x4D475054  /* "MGPT" */
+#define CKPT_VERSION 2
+
+static int file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
     fclose(f);
-    printf("  [checkpoint] %s  (%d params, %.2f KB)\n", path, m->lay.total,
-           (float)(m->lay.total*4) / 1024.0f);
+    return 1;
 }
 
-static int load_ckpt(Model *m, const char *path) {
+/* True if both paths refer to the same existing file. */
+static int same_file(const char *a, const char *b) {
+    if (strcmp(a, b) == 0) return 1;
+#ifdef _WIN32
+    char *fa = _fullpath(NULL, a, 0);
+    char *fb = _fullpath(NULL, b, 0);
+    int same = (fa && fb && _stricmp(fa, fb) == 0);
+    free(fa); free(fb);
+    return same;
+#else
+    struct stat sa, sb;
+    return stat(a, &sa) == 0 && stat(b, &sb) == 0 &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+#endif
+}
+
+static int read_exact(FILE *f, void *p, size_t size, size_t n) {
+    return fread(p, size, n, f) == n;
+}
+
+static int write_exact(FILE *f, const void *p, size_t size, size_t n) {
+    return fwrite(p, size, n, f) == n;
+}
+
+/* Replace dst with src via rename; Windows rename cannot overwrite. */
+static int replace_file(const char *src, const char *dst) {
+#ifdef _WIN32
+    if (rename(src, dst) == 0) return 1;
+    remove(dst);
+#endif
+    if (rename(src, dst) == 0) return 1;
+    perror("rename");
+    remove(src);
+    return 0;
+}
+
+/*
+ * Version 2 format (native binary):
+ *   int magic, int version, int hp[6], int nparams, uint64_t step,
+ *   float params[nparams], float adam_m[nparams], float adam_v[nparams]
+ * Version 1 (legacy, weights-only):
+ *   int magic, int hp[6], int nparams, float params[nparams]
+ */
+static int save_ckpt(const Model *m, const char *path, uint64_t step) {
+    size_t path_len = strlen(path);
+    char *tmp = malloc_check(path_len + 5); /* "<path>.tmp" */
+    snprintf(tmp, path_len + 5, "%s.tmp", path);
+
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        fprintf(stderr, "save_ckpt: cannot open %s: %s\n", tmp, strerror(errno));
+        free(tmp);
+        return 0;
+    }
+
+    int magic = CKPT_MAGIC;
+    int version = CKPT_VERSION;
+    int hp[6] = {VOCAB_SIZE, CTX_LEN, EMBED_DIM, NUM_HEADS, NUM_LAYERS, FF_DIM};
+    int np = m->lay.total;
+    size_t n = (size_t)np;
+    int ok = write_exact(f, &magic, sizeof(magic), 1) &&
+             write_exact(f, &version, sizeof(version), 1) &&
+             write_exact(f, hp, sizeof(hp[0]), 6) &&
+             write_exact(f, &np, sizeof(np), 1) &&
+             write_exact(f, &step, sizeof(step), 1) &&
+             write_exact(f, m->params, sizeof(float), n) &&
+             write_exact(f, m->adam_m, sizeof(float), n) &&
+             write_exact(f, m->adam_v, sizeof(float), n);
+    if (fclose(f) != 0) ok = 0;
+
+    if (!ok) {
+        fprintf(stderr, "save_ckpt: write failed for %s\n", tmp);
+        remove(tmp);
+        free(tmp);
+        return 0;
+    }
+    if (!replace_file(tmp, path)) {
+        fprintf(stderr, "save_ckpt: could not replace %s\n", path);
+        free(tmp);
+        return 0;
+    }
+    double kb = (double)(9*sizeof(int) + sizeof(uint64_t) +
+                         3*n*sizeof(float)) / 1024.0;
+    printf("  [checkpoint] %s  (step %llu, %d params, %.2f KB)\n", path,
+           (unsigned long long)step, np, kb);
+    free(tmp);
+    return 1;
+}
+
+static int load_ckpt(Model *m, const char *path, uint64_t *step_out,
+                     int *legacy_out) {
+    if (step_out) *step_out = 0;
+    if (legacy_out) *legacy_out = 0;
+
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "Cannot open %s\n", path); return 0; }
+
     int magic;
-    if (fread(&magic, sizeof(magic), 1, f) != 1 || magic != 0x4D475054) {
+    if (!read_exact(f, &magic, sizeof(magic), 1) || magic != CKPT_MAGIC) {
         fprintf(stderr, "Bad or truncated checkpoint: %s\n", path);
         fclose(f); return 0;
     }
-    int hp[6];
-    if (fread(hp, sizeof(hp[0]), 6, f) != 6) {
+
+    int first, version;
+    if (!read_exact(f, &first, sizeof(first), 1)) {
         fprintf(stderr, "Truncated checkpoint header: %s\n", path);
         fclose(f); return 0;
     }
+    int hp[6];
+    if (first == CKPT_VERSION) {
+        version = CKPT_VERSION;
+        if (!read_exact(f, hp, sizeof(hp[0]), 6)) {
+            fprintf(stderr, "Truncated checkpoint header: %s\n", path);
+            fclose(f); return 0;
+        }
+    } else if (first == VOCAB_SIZE) {
+        version = 1;
+        hp[0] = first;
+        if (!read_exact(f, &hp[1], sizeof(hp[0]), 5)) {
+            fprintf(stderr, "Truncated checkpoint header: %s\n", path);
+            fclose(f); return 0;
+        }
+    } else {
+        fprintf(stderr, "Unsupported checkpoint version/architecture: %s\n",
+                path);
+        fclose(f); return 0;
+    }
+
     if (hp[0]!=VOCAB_SIZE || hp[1]!=CTX_LEN || hp[2]!=EMBED_DIM ||
         hp[3]!=NUM_HEADS  || hp[4]!=NUM_LAYERS || hp[5]!=FF_DIM) {
         fprintf(stderr, "Checkpoint arch mismatch\n"); fclose(f); return 0;
     }
+
     int np;
-    if (fread(&np, sizeof(np), 1, f) != 1) {
+    if (!read_exact(f, &np, sizeof(np), 1)) {
         fprintf(stderr, "Truncated checkpoint: missing parameter count\n");
         fclose(f); return 0;
     }
@@ -851,12 +967,39 @@ static int load_ckpt(Model *m, const char *path) {
                 np, m->lay.total);
         fclose(f); return 0;
     }
-    if (fread(m->params, sizeof(float), (size_t)np, f) != (size_t)np) {
+
+    uint64_t step = 0;
+    if (version == CKPT_VERSION && !read_exact(f, &step, sizeof(step), 1)) {
+        fprintf(stderr, "Truncated checkpoint: missing step count\n");
+        fclose(f); return 0;
+    }
+
+    size_t n = (size_t)np;
+    if (!read_exact(f, m->params, sizeof(float), n)) {
         fprintf(stderr, "Truncated checkpoint data: %s\n", path);
         fclose(f); return 0;
     }
+    if (version == CKPT_VERSION) {
+        if (!read_exact(f, m->adam_m, sizeof(float), n) ||
+            !read_exact(f, m->adam_v, sizeof(float), n)) {
+            fprintf(stderr, "Truncated checkpoint optimizer state: %s\n", path);
+            fclose(f); return 0;
+        }
+    } else {
+        /* Legacy weights-only checkpoint: start Adam from zero. */
+        memset(m->adam_m, 0, n * sizeof(float));
+        memset(m->adam_v, 0, n * sizeof(float));
+    }
     fclose(f);
-    printf("  Loaded checkpoint: %s\n", path);
+
+    if (version == 1) {
+        if (legacy_out) *legacy_out = 1;
+        printf("  Loaded legacy weights-only checkpoint: %s\n", path);
+    } else {
+        if (step_out) *step_out = step;
+        printf("  Loaded checkpoint: %s (step %llu)\n", path,
+               (unsigned long long)step);
+    }
     return 1;
 }
 
@@ -873,7 +1016,7 @@ int main(int argc, char **argv) {
         printf("   Mini GPT  -  From Scratch in Pure C\n");
         printf("  ============================================\n\n");
         printf("  Usage:\n");
-        printf("    minigpt train <input.txt> [steps] [lr]\n");
+        printf("    minigpt train <input.txt> [steps] [lr] [--resume file] [--out file] [--force]\n");
         printf("    minigpt generate <checkpoint.bin> [prompt] [length] [temp]\n\n");
         printf("  Architecture:\n");
         printf("    Embed dim: %d   Heads: %d   Layers: %d\n", EMBED_DIM, NUM_HEADS, NUM_LAYERS);
@@ -889,13 +1032,53 @@ int main(int argc, char **argv) {
     /* ------------------------------------------------------------------ */
     if (strcmp(argv[1], "train") == 0) {
         if (argc < 3) {
-            fprintf(stderr, "Usage: minigpt train <input.txt> [steps] [lr]\n");
+            fprintf(stderr, "Usage: minigpt train <input.txt> [steps] [lr]"
+                            " [--resume file] [--out file] [--force]\n");
+            return 1;
+        }
+
+        const char *input_path = argv[2];
+        const char *resume_path = NULL;
+        const char *out_path = "checkpoint.bin";
+        int steps = DEFAULT_STEPS;
+        float lr = DEFAULT_LR;
+        int force = 0;
+        int positional = 0;
+        for (int i = 3; i < argc; i++) {
+            if (strcmp(argv[i], "--resume") == 0) {
+                if (++i >= argc) {
+                    fprintf(stderr, "Missing file after --resume\n");
+                    return 1;
+                }
+                resume_path = argv[i];
+            } else if (strcmp(argv[i], "--out") == 0) {
+                if (++i >= argc) {
+                    fprintf(stderr, "Missing file after --out\n");
+                    return 1;
+                }
+                out_path = argv[i];
+            } else if (strcmp(argv[i], "--force") == 0) {
+                force = 1;
+            } else if (argv[i][0] == '-' && argv[i][1] == '-') {
+                fprintf(stderr, "Unknown option: %s\n", argv[i]);
+                return 1;
+            } else if (positional == 0) {
+                steps = atoi(argv[i]); positional++;
+            } else if (positional == 1) {
+                lr = (float)atof(argv[i]); positional++;
+            } else {
+                fprintf(stderr, "Too many arguments: %s\n", argv[i]);
+                return 1;
+            }
+        }
+        if (steps <= 0) {
+            fprintf(stderr, "steps must be positive\n");
             return 1;
         }
 
         /* Load data */
         int text_len = 0;
-        char *text = load_text(argv[2], &text_len);
+        char *text = load_text(input_path, &text_len);
         if (!text) return 1;
         if (text_len < CTX_LEN + 1) {
             fprintf(stderr, "Text too short! Need >= %d chars, got %d\n",
@@ -903,29 +1086,55 @@ int main(int argc, char **argv) {
             free(text); return 1;
         }
 
-        int steps = (argc > 3) ? atoi(argv[3]) : DEFAULT_STEPS;
-        float lr  = (argc > 4) ? (float)atof(argv[4]) : DEFAULT_LR;
+        /* Never overwrite an existing output unless it is the resumed file. */
+        if (!force && file_exists(out_path) &&
+            !(resume_path && same_file(out_path, resume_path))) {
+            fprintf(stderr, "Refusing to overwrite existing output file '%s'"
+                            " (use --force or a different --out)\n", out_path);
+            free(text);
+            return 1;
+        }
+
+        /* Init model */
+        Model m;
+        init_model(&m);
+
+        uint64_t start_step = 0;
+        int legacy = 0;
+        if (resume_path) {
+            if (!load_ckpt(&m, resume_path, &start_step, &legacy)) {
+                free_model(&m); free(text); return 1;
+            }
+            if (legacy) {
+                fprintf(stderr, "WARNING: %s is a weights-only checkpoint;"
+                                " Adam state starts at zero and step count at 0.\n",
+                        resume_path);
+            }
+        }
 
         printf("\n");
         printf("  ============================================\n");
         printf("   Mini GPT  -  Training\n");
         printf("  ============================================\n");
-        printf("  Data:       %s (%d chars)\n", argv[2], text_len);
-        printf("  Steps:      %d\n", steps);
+        printf("  Data:       %s (%d chars)\n", input_path, text_len);
+        if (resume_path)
+            printf("  Resume:     %s (step %llu)\n", resume_path,
+                   (unsigned long long)start_step);
+        printf("  Out:        %s\n", out_path);
+        printf("  Steps:      %d additional (through step %llu)\n", steps,
+               (unsigned long long)(start_step + (uint64_t)steps));
         printf("  LR:         %.1e\n", lr);
         printf("  Grad accum: %d\n", GRAD_ACCUM_STEPS);
-
-        /* Init model */
-        Model m;
-        init_model(&m);
         printf("  Parameters: %d  (%.2f KB)\n", m.lay.total,
                (float)(m.lay.total*4)/1024.0f);
         printf("  ============================================\n\n");
 
         float avg_loss = 0.0f;
         clock_t t0 = clock();
+        int save_failed = 0;
 
-        for (int step = 1; step <= steps; step++) {
+        for (int i = 1; i <= steps; i++) {
+            uint64_t gstep = start_step + (uint64_t)i;
             memset(m.grads, 0, (size_t)m.lay.total * sizeof(float));
             float batch_loss = 0.0f;
 
@@ -943,33 +1152,42 @@ int main(int argc, char **argv) {
                 model_backward(&m, inp_tok, tgt_tok);
             }
 
-            adamw_step(&m, lr, step);
+            adamw_step(&m, lr, gstep);
 
-            avg_loss = (step == 1) ? batch_loss : 0.95f*avg_loss + 0.05f*batch_loss;
+            avg_loss = (i == 1) ? batch_loss : 0.95f*avg_loss + 0.05f*batch_loss;
 
-            if (step % PRINT_INTERVAL == 0 || step == 1) {
+            if (i == 1 || gstep % PRINT_INTERVAL == 0) {
                 double elapsed = (double)(clock() - t0) / CLOCKS_PER_SEC;
-                printf("  step %5d/%d | loss %.4f | avg %.4f | %.1fs\n",
-                       step, steps, batch_loss, avg_loss, elapsed);
+                printf("  step %5llu/%llu | loss %.4f | avg %.4f | %.1fs\n",
+                       (unsigned long long)gstep,
+                       (unsigned long long)(start_step + (uint64_t)steps),
+                       batch_loss, avg_loss, elapsed);
             }
 
-            if (step % GEN_INTERVAL == 0) {
-                printf("\n  --- sample (step %d) ---\n  ", step);
+            if (gstep % GEN_INTERVAL == 0) {
+                printf("\n  --- sample (step %llu) ---\n  ",
+                       (unsigned long long)gstep);
                 generate(&m, " ", 200, 0.8f);
                 printf("  ---\n\n");
             }
 
-            if (step % SAVE_INTERVAL == 0 || step == steps) {
-                save_ckpt(&m, "checkpoint.bin");
+            if (gstep % SAVE_INTERVAL == 0 || i == steps) {
+                if (!save_ckpt(&m, out_path, gstep)) {
+                    save_failed = 1;
+                    break;
+                }
             }
         }
 
         double total_sec = (double)(clock() - t0) / CLOCKS_PER_SEC;
-        printf("\n  Done! Total time: %.1f seconds\n", total_sec);
-        printf("  Final avg loss: %.4f\n\n", avg_loss);
+        if (!save_failed) {
+            printf("\n  Done! Total time: %.1f seconds\n", total_sec);
+            printf("  Final avg loss: %.4f\n\n", avg_loss);
+        }
 
         free(text);
         free_model(&m);
+        if (save_failed) return 1;
 
     /* ------------------------------------------------------------------ */
     /*  GENERATE                                                          */
@@ -983,7 +1201,7 @@ int main(int argc, char **argv) {
 
         Model m;
         init_model(&m);
-        if (!load_ckpt(&m, argv[2])) { free_model(&m); return 1; }
+        if (!load_ckpt(&m, argv[2], NULL, NULL)) { free_model(&m); return 1; }
 
         const char *prompt = (argc > 3) ? argv[3] : "\n";
         int length         = (argc > 4) ? atoi(argv[4]) : 500;
