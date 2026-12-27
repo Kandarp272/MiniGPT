@@ -780,16 +780,57 @@ static float eval_validation(Model *m, const char *text, int val_start,
 /*  Text Generation                                                           */
 /* ========================================================================== */
 
+/* Fill tokens with the prompt, keeping only the last CTX_LEN bytes. */
+static int prompt_to_tokens(const char *prompt, int *tokens) {
+    int full_len = (int)strlen(prompt);
+    int plen = full_len;
+    const char *src = prompt;
+    if (plen > CTX_LEN) {
+        src += plen - CTX_LEN;
+        plen = CTX_LEN;
+    }
+    for (int i = 0; i < plen; i++)
+        tokens[i] = (unsigned char)src[i];
+    return plen;
+}
+
+/* Pick the next byte: greedy argmax for temp <= 0, otherwise sampling. */
+static int sample_next(const float *logits, float temp) {
+    if (temp <= 0.0f) {
+        int best = 0;
+        for (int c = 1; c < VOCAB_SIZE; c++)
+            if (logits[c] > logits[best]) best = c;
+        return best;
+    }
+
+    float scaled[VOCAB_SIZE];
+    float probs[VOCAB_SIZE];
+    float mx = -1e30f;
+    for (int c = 0; c < VOCAB_SIZE; c++) {
+        scaled[c] = logits[c] / temp;
+        if (scaled[c] > mx) mx = scaled[c];
+    }
+    float sm = 0.0f;
+    for (int c = 0; c < VOCAB_SIZE; c++) {
+        probs[c] = expf(scaled[c] - mx);
+        sm += probs[c];
+    }
+    for (int c = 0; c < VOCAB_SIZE; c++) probs[c] /= sm;
+
+    float r = rand_float(), cum = 0.0f;
+    int next = VOCAB_SIZE - 1;
+    for (int c = 0; c < VOCAB_SIZE; c++) {
+        cum += probs[c];
+        if (r < cum) { next = c; break; }
+    }
+    return next;
+}
+
 static void generate(Model *m, const char *prompt, int max_tok, float temp) {
     int tokens[CTX_LEN];
     memset(tokens, 0, sizeof(tokens));
 
-    int plen = (int)strlen(prompt);
-    if (plen > CTX_LEN) plen = CTX_LEN;
-    for (int i = 0; i < plen; i++)
-        tokens[i] = (unsigned char)prompt[i];
-
-    int cur = plen;
+    int cur = prompt_to_tokens(prompt, tokens);
     if (cur == 0) { tokens[0] = '\n'; cur = 1; }
 
     printf("%s", prompt);
@@ -797,33 +838,9 @@ static void generate(Model *m, const char *prompt, int max_tok, float temp) {
     for (int i = 0; i < max_tok; i++) {
         model_forward(m, tokens, NULL);
 
-        /* Copy logits at last real position & apply temperature */
-        float logits[VOCAB_SIZE];
-        memcpy(logits, m->act.logits + (cur-1)*VOCAB_SIZE,
-               VOCAB_SIZE * sizeof(float));
-
-        if (temp > 0.0f)
-            for (int c = 0; c < VOCAB_SIZE; c++) logits[c] /= temp;
-
-        /* Softmax */
-        float mx = -1e30f;
-        for (int c = 0; c < VOCAB_SIZE; c++)
-            if (logits[c] > mx) mx = logits[c];
-        float sm = 0.0f;
-        float probs[VOCAB_SIZE];
-        for (int c = 0; c < VOCAB_SIZE; c++) {
-            probs[c] = expf(logits[c] - mx);
-            sm += probs[c];
-        }
-        for (int c = 0; c < VOCAB_SIZE; c++) probs[c] /= sm;
-
-        /* Sample */
-        float r = rand_float(), cum = 0.0f;
-        int next = VOCAB_SIZE - 1;
-        for (int c = 0; c < VOCAB_SIZE; c++) {
-            cum += probs[c];
-            if (r < cum) { next = c; break; }
-        }
+        /* Use logits at the last real position for the next byte */
+        const float *logits = m->act.logits + (cur - 1) * VOCAB_SIZE;
+        int next = sample_next(logits, temp);
 
         putchar(next);
         fflush(stdout);
