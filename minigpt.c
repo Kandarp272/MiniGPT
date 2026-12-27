@@ -62,6 +62,12 @@
 #define GEN_INTERVAL      500
 #define PRINT_INTERVAL    50
 #define SAVE_INTERVAL     1000
+#ifndef VAL_INTERVAL
+#define VAL_INTERVAL      500
+#endif
+#ifndef VAL_WINDOWS
+#define VAL_WINDOWS       8
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -747,6 +753,29 @@ static char *load_text(const char *path, int *out_len) {
     return buf;
 }
 
+/*
+ * Mean loss over VAL_WINDOWS evenly spaced fixed windows in the validation
+ * slice.  Forward-only and does not touch the training RNG.
+ */
+static float eval_validation(Model *m, const char *text, int val_start,
+                             int val_len) {
+    int inp[CTX_LEN], tgt[CTX_LEN];
+    int span = val_len - (CTX_LEN + 1);
+    float total = 0.0f;
+    for (int w = 0; w < VAL_WINDOWS; w++) {
+        int offset = (VAL_WINDOWS > 1 && span > 0)
+                   ? (int)((long long)w * span / (VAL_WINDOWS - 1))
+                   : 0;
+        int start = val_start + offset;
+        for (int t = 0; t < CTX_LEN; t++) {
+            inp[t] = (unsigned char)text[start + t];
+            tgt[t] = (unsigned char)text[start + t + 1];
+        }
+        total += model_forward(m, inp, tgt);
+    }
+    return total / (float)VAL_WINDOWS;
+}
+
 /* ========================================================================== */
 /*  Text Generation                                                           */
 /* ========================================================================== */
@@ -1076,13 +1105,17 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        /* Load data */
+        /* Load data: first 90% trains, last 10% validates. */
         int text_len = 0;
         char *text = load_text(input_path, &text_len);
         if (!text) return 1;
-        if (text_len < CTX_LEN + 1) {
-            fprintf(stderr, "Text too short! Need >= %d chars, got %d\n",
-                    CTX_LEN+1, text_len);
+        int train_len = (int)((long long)text_len * 9 / 10);
+        int val_len = text_len - train_len;
+        if (train_len < CTX_LEN + 1 || val_len < CTX_LEN + 1) {
+            fprintf(stderr, "Text too short for train/validation split:"
+                            " need >= %d chars in each split, got %d train"
+                            " and %d validation (total %d)\n",
+                    CTX_LEN + 1, train_len, val_len, text_len);
             free(text); return 1;
         }
 
@@ -1107,7 +1140,9 @@ int main(int argc, char **argv) {
             }
             if (legacy) {
                 fprintf(stderr, "WARNING: %s is a weights-only checkpoint;"
-                                " Adam state starts at zero and step count at 0.\n",
+                                " Adam state starts at zero and step count at 0."
+                                " It predates the validation split and may have"
+                                " trained on the held-out 10%%.\n",
                         resume_path);
             }
         }
@@ -1116,7 +1151,8 @@ int main(int argc, char **argv) {
         printf("  ============================================\n");
         printf("   Mini GPT  -  Training\n");
         printf("  ============================================\n");
-        printf("  Data:       %s (%d chars)\n", input_path, text_len);
+        printf("  Data:       %s (%d chars: %d train / %d val)\n",
+               input_path, text_len, train_len, val_len);
         if (resume_path)
             printf("  Resume:     %s (step %llu)\n", resume_path,
                    (unsigned long long)start_step);
@@ -1140,7 +1176,7 @@ int main(int argc, char **argv) {
 
             for (int ga = 0; ga < GRAD_ACCUM_STEPS; ga++) {
                 /* Sample random subsequence of length CTX_LEN + 1 */
-                int start = rand_int(text_len - CTX_LEN);
+                int start = rand_int(train_len - CTX_LEN);
                 int inp_tok[CTX_LEN], tgt_tok[CTX_LEN];
                 for (int t = 0; t < CTX_LEN; t++) {
                     inp_tok[t] = (unsigned char)text[start + t];
@@ -1162,6 +1198,12 @@ int main(int argc, char **argv) {
                        (unsigned long long)gstep,
                        (unsigned long long)(start_step + (uint64_t)steps),
                        batch_loss, avg_loss, elapsed);
+            }
+
+            if (gstep % VAL_INTERVAL == 0) {
+                float val_loss = eval_validation(&m, text, train_len, val_len);
+                printf("  step %5llu | val loss %.4f (fixed %d windows, last 10%%)\n",
+                       (unsigned long long)gstep, val_loss, VAL_WINDOWS);
             }
 
             if (gstep % GEN_INTERVAL == 0) {
