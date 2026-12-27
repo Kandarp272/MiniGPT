@@ -1,0 +1,9 @@
+# Build output
+minigpt
+minigpt.exe
+*.o
+*.obj
+
+# OS files
+.DS_Store
+Thumbs.db
